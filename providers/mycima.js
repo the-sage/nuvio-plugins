@@ -277,10 +277,7 @@ async function siteSearch(query) {
     log("blocked by Cloudflare challenge on search:", r.status);
     return [];
   }
-  if (r.ok) {
-    const found = parseWatchLinks(r.text);
-    if (found.length) return found;
-  }
+  if (r.ok && (r.text || "").length > 5000) return parseWatchLinks(r.text);
   // search.php is empty for plain single words/phrases like "Victorian Psycho";
   // ajax-search.php handles those (exact title substrings only), so use it as fallback.
   const a = await httpPost(BASE + "/ajax-search.php", "queryString=" + encodeURIComponent(query), {
@@ -300,15 +297,19 @@ async function siteSearch(query) {
 async function searchForItem(queries, matcher) {
   const pool = [];
   const seen = new Set();
-  let n = 0;
-  for (const q of queries) {
-    if (n++ > 0) await sleep(400);
-    const res = await siteSearch(q);
-    for (const r of res) {
+  const add = (res) => {
+    for (const r of res || []) {
       if (seen.has(r.vid)) continue;
       seen.add(r.vid);
       pool.push(r);
     }
+  };
+  // Ask a few title variants at once: one round trip instead of one per variant
+  // (VyseTV gives a plugin 17 s of network time, so round trips matter).
+  for (let i = 0; i < queries.length; i += 4) {
+    const batch = queries.slice(i, i + 4);
+    const results = await Promise.all(batch.map((q) => siteSearch(q).catch(() => [])));
+    for (const res of results) add(res);
     const hit = matcher(pool);
     if (hit) return hit;
     if (blocked) break;
@@ -360,9 +361,13 @@ function pickEpisode(pool, titles, season, episode) {
     const len = titleLenMatch(nt, wanted);
     if (!len) continue;
     if (parseSeason(r.title) !== season || parseEpisode(r.title) !== episode) continue;
-    if (len > bestScore) {
+    // Prefer a title that names the season explicitly ("الموسم الاول") over one that
+    // only implies it ("اللعبة 4 الحلقة 11").
+    const explicitSeason = /الموسم/.test(norm(r.title)) ? 5 : 0;
+    const score = len + explicitSeason;
+    if (score > bestScore) {
       best = r;
-      bestScore = len;
+      bestScore = score;
     }
   }
   return best;
@@ -509,17 +514,19 @@ function hlsQualityFromText(text) {
   return "Auto";
 }
 
-async function hlsQuality(url, headers) {
+// One request checks an HLS URL and reads its RESOLUTION: { ok, quality } / { ok:false } for a
+// page that is not a playlist / { err:true } when the request itself failed.
+async function probeHls(url, headers) {
   try {
     const res = await fetch(url, {
       headers: Object.assign({}, headers || {}, { Range: "bytes=0-4095" }),
     });
-    if (!res.ok) return "Auto";
-    const text = await res.text();
-    if (!/#EXTM3U/.test(text)) return "Auto";
-    return hlsQualityFromText(text);
+    if (res.status !== 200 && res.status !== 206) return { err: true };
+    const text = typeof res.text === "function" ? String((await res.text()) || "") : "";
+    if (!/#EXTM3U/.test(text)) return { ok: false };
+    return { ok: true, quality: hlsQualityFromText(text) };
   } catch (err) {
-    return "Auto";
+    return { err: true };
   }
 }
 
@@ -533,8 +540,16 @@ async function resolveMoly(url, label, streamTitle, out) {
   }
   if (!file) return false;
   const headers = { "User-Agent": UA, Referer: r.url || url, Origin: originOf(r.url || url) };
-  const quality = /\.m3u8/i.test(file) ? await hlsQuality(file, headers) : "Auto";
-  out.push(mkStream(label, file, streamTitle, headers, quality));
+  const stream = mkStream(label, file, streamTitle, headers, "Auto");
+  if (/\.(m3u8|txt)(\?|$)/i.test(file)) {
+    const p = await probeHls(file, headers);
+    if (p.ok === false) return false;
+    if (p.ok) {
+      stream.quality = p.quality;
+      stream._checked = true;
+    }
+  }
+  out.push(stream);
   return true;
 }
 
@@ -606,8 +621,14 @@ async function resolveStreamHg(url, label, streamTitle, out) {
 
   for (const file of cands) {
     const stream = mkStream(label, file, streamTitle, headers, "Auto");
-    if (!(await playable(stream))) continue;
-    stream.quality = /\.(m3u8|txt)(\?|$)/i.test(file) ? await hlsQuality(file, headers) : "Auto";
+    if (/\.(m3u8|txt)(\?|$)/i.test(file)) {
+      const p = await probeHls(file, headers);
+      if (p.ok === false) continue;
+      if (p.ok) {
+        stream.quality = p.quality;
+        stream._checked = true;
+      }
+    } else if (!(await playable(stream))) continue;
     out.push(stream);
     return true;
   }
@@ -628,9 +649,46 @@ async function resolveGeneric(url, label, streamTitle, out) {
   }
   if (!file) return false;
   const headers = { "User-Agent": UA, Referer: r.url || url, Origin: originOf(r.url || url) };
-  const quality = /\.m3u8/i.test(file) ? await hlsQuality(file, headers) : "Auto";
-  out.push(mkStream(label, file, streamTitle, headers, quality));
+  const stream = mkStream(label, file, streamTitle, headers, "Auto");
+  if (/\.(m3u8|txt)(\?|$)/i.test(file)) {
+    const p = await probeHls(file, headers);
+    if (p.ok === false) return false;
+    if (p.ok) {
+      stream.quality = p.quality;
+      stream._checked = true;
+    }
+  }
+  out.push(stream);
   return true;
+}
+
+// Never let one dead embed host (DNS blackhole, hung TLS) eat the whole time budget:
+// runtimes like VyseTV give a plugin ~17 s of network time.
+function withTimeout(promise, ms) {
+  return new Promise((resolve) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (!done) {
+        done = true;
+        resolve(false);
+      }
+    }, ms);
+    Promise.resolve(promise)
+      .then((v) => {
+        if (!done) {
+          done = true;
+          clearTimeout(timer);
+          resolve(v);
+        }
+      })
+      .catch(() => {
+        if (!done) {
+          done = true;
+          clearTimeout(timer);
+          resolve(false);
+        }
+      });
+  });
 }
 
 async function resolveServer(server, streamTitle, out) {
@@ -665,22 +723,27 @@ function mkStream(label, url, streamTitle, headers, quality) {
 }
 
 // First bytes of the link with the headers the player will send: HLS playlist, MP4/MKV, MPEG-TS or WebM.
+// Uses res.text() rather than arrayBuffer(): some plugin runtimes (VyseTV's fetch) only have text().
 async function playable(stream) {
+  if (stream && stream._checked) return true;
   try {
     const res = await fetch(stream.url, {
       headers: Object.assign({}, stream.headers || {}, { Range: "bytes=0-511" }),
     });
     if (res.status !== 200 && res.status !== 206) return false;
-    const cl = parseInt(res.headers.get("content-length") || "0", 10);
+    const cl = parseInt((res.headers && res.headers.get && res.headers.get("content-length")) || "0", 10);
     if (res.status === 200 && cl > 2000000) return false;
-    const b = new Uint8Array(await res.arrayBuffer()).slice(0, 512);
-    const text = String.fromCharCode.apply(null, Array.from(b.slice(0, 16))).trimStart();
-    return (
-      text.startsWith("#EXTM3U") ||
-      (b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) || // ftyp (MP4)
-      (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) || // Matroska / WebM
-      b[0] === 0x47 // MPEG-TS
-    );
+    let head = "";
+    if (typeof res.text === "function") head = String((await res.text()) || "").slice(0, 64);
+    else if (typeof res.arrayBuffer === "function") {
+      head = String.fromCharCode.apply(null, Array.from(new Uint8Array(await res.arrayBuffer()).slice(0, 16)));
+    } else return false;
+    const t = head.replace(/^\uFEFF/, "").replace(/^\s+/, "");
+    if (t.indexOf("#EXTM3U") === 0) return true;
+    if (head.indexOf("ftyp") >= 0 && head.indexOf("ftyp") <= 16) return true; // MP4/M4V
+    if (head.charCodeAt(0) === 0x1a && head.charCodeAt(1) === 0x45) return true; // Matroska / WebM
+    if (head.charCodeAt(0) === 0x47) return true; // MPEG-TS
+    return false;
   } catch (err) {
     return false;
   }
@@ -707,26 +770,33 @@ async function getStreams(tmdbId, mediaType = "movie", seasonNum = null, episode
     if (isMovie) {
       const matcher = (pool) => pickMovie(pool, titles, year);
       const names = titles.slice(0, 4);
-      const primary = names.slice();
-      const secondary = [];
-      if (year) for (const t of names.slice(0, 2)) secondary.push(`${t} ${year}`);
-      item = await searchForItem(primary, matcher);
-      if (!item && !blocked && secondary.length) item = await searchForItem(secondary, matcher);
+      const queries = [];
+      for (const t of names) {
+        queries.push(t);
+        if (year) queries.push(`${t} ${year}`);
+      }
+      item = await searchForItem(queries, matcher);
     } else {
       const seasonLabel = s >= 1 && s < SEASON_WORD.length ? SEASON_WORD[s] : String(s);
       const matcher = (pool) => pickEpisode(pool, titles, s, e);
-      const names = titles.slice(0, 4);
-
-      const primary = names.map((t) => `${t} \u0627\u0644\u0645\u0648\u0633\u0645 ${seasonLabel} \u0627\u0644\u062d\u0644\u0642\u0629 ${e}`);
-      item = await searchForItem(primary, matcher);
-
+      const names = titles.slice(0, 3);
+      // The site's search answers some word combinations and not others, so try the
+      // variants that work in practice side by side ("X الموسم الاول الحلقة 1" for
+      // Latin titles, "X الموسم الاول" for Arabic ones, then the bare title).
+      const queries = [];
+      for (const t of names) {
+        queries.push(`${t} \u0627\u0644\u0645\u0648\u0633\u0645 ${seasonLabel} \u0627\u0644\u062d\u0644\u0642\u0629 ${e}`);
+        queries.push(`${t} \u0627\u0644\u0645\u0648\u0633\u0645 ${seasonLabel}`);
+        queries.push(t);
+      }
+      item = await searchForItem(queries, matcher);
       if (!item && !blocked) {
-        const secondary = [];
+        const more = [];
         for (const t of names.slice(0, 2)) {
-          if (s === 1) secondary.push(`${t} \u0627\u0644\u062d\u0644\u0642\u0629 ${e}`);
-          secondary.push(`${t} \u0627\u0644\u0645\u0648\u0633\u0645 ${s} \u0627\u0644\u062d\u0644\u0642\u0629 ${e}`);
+          more.push(`${t} \u0627\u0644\u062d\u0644\u0642\u0629 ${e}`);
+          more.push(`${t} \u0627\u0644\u0645\u0648\u0633\u0645 ${s} \u0627\u0644\u062d\u0644\u0642\u0629 ${e}`);
         }
-        item = await searchForItem(secondary, matcher);
+        item = await searchForItem(more, matcher);
       }
     }
 
@@ -757,7 +827,7 @@ async function getStreams(tmdbId, mediaType = "movie", seasonNum = null, episode
 
     const streamTitle = isMovie ? `${title}${year ? ` (${year})` : ""}` : `${title} S${pad2(s)}E${pad2(e)}`;
     const out = [];
-    await Promise.all(servers.map((sv) => resolveServer(sv, streamTitle, out).catch(() => false)));
+    await Promise.all(servers.map((sv) => withTimeout(resolveServer(sv, streamTitle, out), 7000)));
 
     const seen = new Set();
     const unique = [];
