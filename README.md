@@ -19,6 +19,7 @@ Nuvio local scrapers (JavaScript) for the [Nuvio](https://github.com/nuvio-app/n
 | Oscar TV (discard)| Movies, Series & Anime (ostv-11-11.xyz) | 1080p / 720p / 480p / 360p HLS |
 | AnimeWitcher | Anime Movies & Series (animewitcher.com) — Arabic subs | 1080p / 720p / 480p MP4 |
 | Cima Cloud | Movies, Series & Anime (cima-cloud.com) — full Arabic catalog | 1080p / 720p / 480p HLS & MP4 |
+| MyCima | Movies, Series & Anime (vid.mycima.cc) — Arabic subs | 1080p / 720p / 480p HLS & MP4 |
 | Anime3rb | Anime Movies & Series (anime3rb.com) — Arabic subs | 1080p / 720p / 480p MP4 |
 | Akwam | Movies & Series (akwam.ss / ak.sv) — Arabic content | 1080p / 720p / 480p MP4 |
 | Cinemana | Movies & Series (cinemana.shabakaty.cc) — Arabic subs, Iraq only | MP4 / HLS |
@@ -37,6 +38,17 @@ Nuvio local scrapers (JavaScript) for the [Nuvio](https://github.com/nuvio-app/n
     <img src="https://count.getloli.com/@mo7AmMeD64-nuvio-plugins?name=mo7AmMeD64-nuvio-plugins&theme=rule34&padding=8&offset=0&align=top&scale=1&pixelated=1&darkmode=auto" alt="Visitor count"/>
   </a>
 </div>
+
+## MyCima and Cloudflare
+
+The provider targets `https://vid.mycima.cc` (same Arabic catalogue as my-cima.net).
+Cloudflare fronts the site: browsers / curl / Python pass, while Node.js `fetch` gets
+`403 Just a moment` (Cloudflare flags Node's TLS fingerprint). Nuvio fetches through
+OkHttp, so the provider works there; if a request ever is challenged the provider logs
+`blocked by Cloudflare challenge` and returns nothing. If you need to force it through a
+local Cloudflare-clearing proxy, set `PROXY` at the top of the provider to a service
+exposing `POST /fetch {url, method, headers, body} -> {status, ok, body}` (requests to
+`*.my-cima.net` / `*.mycima.cc` then go through it; embed hosts stay direct).
 
 ## How it works
 

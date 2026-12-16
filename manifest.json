@@ -1,6 +1,6 @@
 {
   "name": "mo7AmMeD64's Nuvio Plugins",
-  "version": "1.8",
+  "version": "1.9",
   "scrapers": [
     {
       "id": "cinemabox",
@@ -173,6 +173,28 @@
         "en"
       ],
       "logo": "https://www.google.com/s2/favicons?domain=cee.buzz&sz=256"
+    },
+    {
+      "id": "mycima",
+      "name": "MyCima",
+      "description": "MyCima (vid.mycima.cc) — Arabic movies, series & anime, HLS/MP4 via vidmoly, mixdrop, hgcloud (StreamHG), uqload and generic embeds (~5-10s)",
+      "version": "1.0",
+      "author": "mo7AmMeD64",
+      "supportedTypes": [
+        "movie",
+        "tv"
+      ],
+      "filename": "providers/mycima.js",
+      "enabled": true,
+      "formats": [
+        "m3u8",
+        "mp4"
+      ],
+      "logo": "https://www.google.com/s2/favicons?domain=mycima.cc&sz=256",
+      "contentLanguage": [
+        "ar",
+        "en"
+      ]
     }
   ]
 }
